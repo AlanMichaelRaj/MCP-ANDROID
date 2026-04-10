@@ -57,6 +57,23 @@ with st.sidebar:
         ]
         st.session_state.setdefault("gemini_models", GEMINI_MODELS)
         model_name = st.selectbox("Select Model", options=st.session_state.gemini_models, index=0)
+        
+        if st.button("🔄 Update Model List"):
+            try:
+                from google import genai
+                client = genai.Client(api_key=api_key)
+                fetched_models = []
+                for m in client.models.list():
+                    name = m.name.replace("models/", "")
+                    fetched_models.append(name)
+                
+                if fetched_models:
+                    st.session_state.gemini_models = fetched_models
+                    st.rerun()
+                else:
+                    st.error("No compatible models found.")
+            except Exception as e:
+                st.error(f"Error fetching models: {e}")
 
     st.divider()
     st.markdown("### How it works")
@@ -102,7 +119,7 @@ def call_llm(system_prompt: str, user_msg: str, model_name: str, json_mode=True)
                 from google.genai import types
                 client = genai.Client(api_key=api_key)
                 config_kwargs = {"temperature": 0}
-                if json_mode:
+                if json_mode and "gemini" in model_name.lower():
                     config_kwargs["response_mime_type"] = "application/json"
                 
                 response = client.models.generate_content(
