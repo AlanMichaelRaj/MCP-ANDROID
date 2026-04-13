@@ -109,6 +109,7 @@ def call_llm(system_prompt: str, user_msg: str, model_name: str, json_mode=True)
                         {"role": "user",   "content": user_msg},
                     ],
                     temperature=0,
+                    max_tokens=2048,
                 )
                 if json_mode:
                     kwargs["response_format"] = {"type": "json_object"}
@@ -118,7 +119,7 @@ def call_llm(system_prompt: str, user_msg: str, model_name: str, json_mode=True)
                 from google import genai
                 from google.genai import types
                 client = genai.Client(api_key=api_key)
-                config_kwargs = {"temperature": 0}
+                config_kwargs = {"temperature": 0, "max_output_tokens": 2048}
                 if json_mode and "gemini" in model_name.lower():
                     config_kwargs["response_mime_type"] = "application/json"
                 
@@ -435,11 +436,11 @@ def generate_plan(
     if semantic_hint:
         hint_block = (
             "\n\n🔴 SEMANTIC RECOVERY ACTIVE — HIGH PRIORITY. Follow this exactly:\n"
-            f"What is on page: {semantic_hint.get('what_i_see', '')}\n"
-            f"Why previous failed: {semantic_hint.get('why_it_failed', '')}\n"
-            f"New strategy: {semantic_hint.get('new_strategy', '')}\n"
+            f"What is on page: {str(semantic_hint.get('what_i_see', ''))}\n"
+            f"Why previous failed: {str(semantic_hint.get('why_it_failed', ''))}\n"
+            f"New strategy: {str(semantic_hint.get('new_strategy', ''))}\n"
             f"Try these selectors: {semantic_hint.get('alternative_selectors', [])}\n"
-            f"Use this code:\n{semantic_hint.get('suggested_code', '')}\n"
+            f"Use this code:\n{str(semantic_hint.get('suggested_code', ''))}\n"
             "DO NOT repeat any previously failed approach."
         )
 
@@ -513,7 +514,7 @@ def generate_plan(
                 
         return plan
     except json.JSONDecodeError as e:
-        st.error(f"JSON parse error: {e}")
+        st.error(f"JSON parse error: {e}\nRaw output: {text}")
         return None
     except Exception as e:
         err = str(e)
@@ -779,9 +780,9 @@ async def run_smart_flow(user_prompt: str, model_name: str):
                                 model_name=model_name,
                             )
 
-                            log(f"   👁 Sees: {semantic_hint.get('what_i_see', '')[:180]}", "info")
-                            log(f"   ❓ Failed because: {semantic_hint.get('why_it_failed', '')[:180]}", "info")
-                            log(f"   💡 New strategy: {semantic_hint.get('new_strategy', '')[:180]}", "info")
+                            log(f"   👁 Sees: {str(semantic_hint.get('what_i_see', ''))[:180]}", "info")
+                            log(f"   ❓ Failed because: {str(semantic_hint.get('why_it_failed', ''))[:180]}", "info")
+                            log(f"   💡 New strategy: {str(semantic_hint.get('new_strategy', ''))[:180]}", "info")
 
                             # ── SEMANTIC DOM RE-INDEX + FUZZY LOCATOR REPAIR ──
                             fresh_map = build_semantic_map(fresh_text)

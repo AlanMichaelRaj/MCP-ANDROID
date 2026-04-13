@@ -180,9 +180,9 @@ def generate_android_plan(
     if semantic_hint:
         hint_block = (
             "\n\n🔴 SEMANTIC RECOVERY — follow this strategy:\n"
-            f"What is on screen: {semantic_hint.get('what_i_see', '')}\n"
-            f"Why previous failed: {semantic_hint.get('why_it_failed', '')}\n"
-            f"New strategy: {semantic_hint.get('new_strategy', '')}\n"
+            f"What is on screen: {str(semantic_hint.get('what_i_see', ''))}\n"
+            f"Why previous failed: {str(semantic_hint.get('why_it_failed', ''))}\n"
+            f"New strategy: {str(semantic_hint.get('new_strategy', ''))}\n"
         )
 
     system_prompt = (
@@ -199,6 +199,7 @@ def generate_android_plan(
         "   - android_launch_app(package: str)       — launch app by package name\n"
         "   - android_tap(text: str)                 — tap element by visible text or content-desc\n"
         "   - android_tap_id(resource_id: str)       — tap element by resource-id\n"
+        "   - android_tap_bounds(bounds: str)        — tap element by its bounds string (e.g., '[100,200][300,400]')\n"
         "   - android_type(text: str, value: str)    — tap an input field (by text/desc) and type value\n"
         "   - android_type_id(resource_id: str, value: str) — find input by resource-id and type value\n"
         "   - android_swipe(direction: str)          — swipe up/down/left/right\n"
@@ -257,7 +258,7 @@ def generate_android_plan(
         return plan
 
     except json.JSONDecodeError as e:
-        _log(f"JSON parse error: {e}", "error")
+        _log(f"JSON parse error: {e}\nRaw text: {text}", "error")
         return None
     except Exception as e:
         err = str(e)
@@ -322,6 +323,9 @@ def execute_android_tool(device, tool_name: str, args: dict) -> str:
             if not el.exists:
                 # Try partial match
                 el = device(textContains=text)
+            if not el.exists:
+                # Try partial match on description
+                el = device(descriptionContains=text)
             if el.exists:
                 el.click()
                 return f"Tapped '{text}'"
@@ -346,6 +350,8 @@ def execute_android_tool(device, tool_name: str, args: dict) -> str:
             if not el.exists:
                 el = device(textContains=text)
             if not el.exists:
+                el = device(descriptionContains=text)
+            if not el.exists:
                 # Try finding any focused EditText
                 el = device(className="android.widget.EditText", focused=True)
             if el.exists:
@@ -367,6 +373,17 @@ def execute_android_tool(device, tool_name: str, args: dict) -> str:
                 return f"Typed '{value}' into id '{resource_id}'"
             else:
                 return f"Error: Input with id '{resource_id}' not found"
+
+        elif tool_name == "android_tap_bounds":
+            bounds = args.get("bounds", "")
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                device.click(cx, cy)
+                return f"Tapped bounds {bounds} at ({cx}, {cy})"
+            else:
+                return f"Error: Invalid bounds format '{bounds}'"
 
         elif tool_name == "android_swipe":
             direction = args.get("direction", "up").lower()
@@ -575,8 +592,8 @@ def run_android_flow(user_prompt: str, model_name: str, call_llm):
                     model_name=model_name,
                     call_llm=call_llm,
                 )
-                _log(f"   👁 Sees: {semantic_hint.get('what_i_see', '')[:180]}", "info")
-                _log(f"   💡 Strategy: {semantic_hint.get('new_strategy', '')[:180]}", "info")
+                _log(f"   👁 Sees: {str(semantic_hint.get('what_i_see', ''))[:180]}", "info")
+                _log(f"   💡 Strategy: {str(semantic_hint.get('new_strategy', ''))[:180]}", "info")
             else:
                 _log(f"   ✅ {result_text}", "success")
 
