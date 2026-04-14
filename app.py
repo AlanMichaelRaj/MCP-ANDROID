@@ -7,6 +7,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from dotenv import load_dotenv
 from android_agent import run_android_flow
+from playwright_converter import ScriptConverter
+
+# Initialize converter
+converter = ScriptConverter()
 
 load_dotenv()
 
@@ -76,6 +80,15 @@ with st.sidebar:
                 st.error(f"Error fetching models: {e}")
 
     st.divider()
+    st.subheader("🛠️ Export Settings")
+    export_lang = st.selectbox(
+        "Convert & Export Script As:",
+        ["JavaScript", "TypeScript", "Python", "Robot"],
+        index=2 # Default to Python
+    )
+    st.session_state.export_lang = export_lang
+
+    st.divider()
     st.markdown("### How it works")
     st.info(
         "1. Enter an instruction.\n"
@@ -86,12 +99,31 @@ with st.sidebar:
     )
 
 # ── Session state ─────────────────────────────────────────────────────────────
-for key, default in [("logs", []), ("screenshot", None), ("screenshots", []), ("agent_state", {})]:
+for key, default in [
+    ("logs", []), ("screenshot", None), ("screenshots", []), ("agent_state", {}),
+    ("script_buffer", []), ("feedback_data", {}), ("export_lang", "Python"),
+    # Plan approval flow
+    ("execution_plan", None),        # list of dicts {step, title, detail}
+    ("plan_approved", None),         # True / False / None (pending)
+    ("plan_denial_count", 0),        # how many times user denied
+    ("pending_prompt", ""),          # the prompt waiting for approval
+    # Real-time execution
+    ("rt_steps", []),                # [{id, title, status, detail}]
+    ("is_running", False),
+]:
     st.session_state.setdefault(key, default)
 
 
 def log(message, level="info"):
-    st.session_state.logs.append({"message": message, "type": level})
+    import uuid
+    log_id = str(uuid.uuid4())
+    st.session_state.logs.append({
+        "id": log_id,
+        "message": message, 
+        "type": level,
+        "feedback": None
+    })
+    return log_id
 
 
 # ── LLM call (provider-agnostic with retry) ───────────────────────────────────
@@ -573,8 +605,19 @@ def get_result_text(result) -> str:
 
 
 # ── Main agent loop ───────────────────────────────────────────────────────────
-async def run_smart_flow(user_prompt: str, model_name: str):
+async def run_smart_flow(user_prompt: str, model_name: str, initial_hint: dict = None, status_obj=None):
     import traceback
+
+    # ── Claude-style status writer (writes into st.status() panel live) ───────
+    _TOOL_ICONS = {
+        "browser_navigate": "🌐", "browser_run_code": "⚡",
+        "browser_snapshot": "📸", "browser_semantic_search": "🔍",
+        "browser_screenshot_full_page": "📷",
+    }
+    def _st_write(msg: str):
+        """Pushes a live update to the st.status() panel (no-op if not set)."""
+        if status_obj is not None:
+            status_obj.write(msg)
 
     script_path = os.path.join(os.getcwd(), "node_modules/@playwright/mcp/cli.js")
     if not os.path.exists(script_path):
@@ -597,7 +640,7 @@ async def run_smart_flow(user_prompt: str, model_name: str):
     max_steps       = 22
     step_count      = 0
     failed_attempts = []    # running log of what has failed and why
-    semantic_hint   = None  # populated by semantic understanding loop
+    semantic_hint   = initial_hint  # populated by semantic understanding loop OR initial correction
     snapshot_text   = ""
     current_url     = "about:blank"
     last_plan_step  = -5    # track when we last called the LLM planner
@@ -608,6 +651,7 @@ async def run_smart_flow(user_prompt: str, model_name: str):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 log("✅ Connected to MCP Server.", "success")
+                _st_write("🔌 Browser automation server connected — starting agent loop")
 
                 while step_count < max_steps:
                     step_count += 1
@@ -668,10 +712,12 @@ async def run_smart_flow(user_prompt: str, model_name: str):
                         break
 
                     log(f"💭 {plan['thought']}", "info")
+                    _st_write(f"🧠 **Step {step_count}** — {plan['thought'][:140]}")
                     st.session_state.agent_state["Strategy"] = plan['thought']
 
                     if plan.get("is_finished"):
                         log("✅ Task completed!", "success")
+                        _st_write("✅ **Task completed successfully!**")
                         try:
                             await session.call_tool("browser_screenshot_full_page", {})
                         except Exception:
@@ -692,13 +738,18 @@ async def run_smart_flow(user_prompt: str, model_name: str):
                             target = args.get("url", "")
                             if target == current_url:
                                 log("⚠️ Navigation skipped (already on page)", "info")
+                                _st_write(f"⏭️ Already on `{target}` — skipping navigation")
                                 continue
+                            _st_write(f"🌐 Navigating to `{target}`")
 
                         if tool_name == "browser_run_code":
                             code = args.get("code", "")
                             # Fix 11: Strip TypeScript annotations before sending to MCP
                             safe_code = strip_typescript(code)
                             args["code"] = safe_code
+                            _st_write("⚡ Executing browser interaction...")
+                            # Add to script buffer
+                            st.session_state.script_buffer.append(code)
 
                             is_valid_code, bad_token = validate_playwright_code(safe_code)
                             if not is_valid_code:
@@ -712,6 +763,7 @@ async def run_smart_flow(user_prompt: str, model_name: str):
 
                         if tool_name == "browser_semantic_search":
                             log(f"🔎 Semantic Search: `{args.get('query', user_prompt)}`", "step")
+                            _st_write(f"🔍 Semantic search: *{args.get('query', user_prompt)[:80]}*")
                             try:
                                 full_snap = await session.call_tool("browser_snapshot", {})
                                 full_text = full_snap.content[0].text if full_snap and full_snap.content else ""
@@ -748,6 +800,7 @@ async def run_smart_flow(user_prompt: str, model_name: str):
 
                         if is_hard_err:
                             log(f"🔴 Error: `{err_pattern}`", "error")
+                            _st_write(f"⚠️ Issue detected: `{err_pattern}` — activating semantic recovery...")
                             st.session_state.agent_state["Failure"] = err_pattern
 
                             # Log what failed
@@ -820,6 +873,7 @@ async def run_smart_flow(user_prompt: str, model_name: str):
                                     # Keep semantic_hint so next plan cycle uses it
                                 else:
                                     log("✅ Semantic fix succeeded!", "success")
+                                    _st_write("✅ Semantic recovery succeeded — continuing...")
                                     semantic_hint = None  # resolved
                                     result_text   = fix_text
 
@@ -837,6 +891,9 @@ async def run_smart_flow(user_prompt: str, model_name: str):
                             "args":   args_safe[:120],
                             "result": result_text[:300] if result_text else "no output",
                         })
+                        
+                        # Add a status log for the specific tool call to allow feedback
+                        log_id = log(f"Executed `{tool_name}`: {args_safe[:50]}...", "success")
 
                     # ── SCREENSHOT after each step ────────────────────────────
                     try:
@@ -861,69 +918,616 @@ async def run_smart_flow(user_prompt: str, model_name: str):
         st.error(f"Detailed Error:\n{traceback.format_exc()}")
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# ── PLAN GENERATOR  (human-readable step list for approval) ──────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+def generate_execution_plan(prompt: str, mode: str, model_name: str) -> list:
+    """
+    Ask the LLM to decompose the user's prompt into a numbered list of
+    human-readable steps BEFORE execution, so the user can approve or deny.
+    Returns a list of dicts: [{"step": int, "title": str, "detail": str}]
+    """
+    is_android = "Android" in mode
+    tool_list = (
+        "android_launch_app, android_tap, android_tap_id, android_type, "
+        "android_swipe, android_press, android_screenshot"
+        if is_android else
+        "browser_navigate, browser_run_code, browser_snapshot, browser_semantic_search"
+    )
+    system = (
+        f"You are an expert {'Android' if is_android else 'web browser'} automation planner.\n"
+        "Your job is to read a user's natural-language goal and produce a NUMBERED, "
+        "human-readable execution plan — NOT code.\n\n"
+        "Rules:\n"
+        "1. Output ONLY valid JSON — no markdown, no backticks.\n"
+        "2. JSON must have exactly one key: \"steps\", an array of objects.\n"
+        "3. Each step object has exactly:\n"
+        '   - "step": integer (1-based)\n'
+        '   - "title": short action label (≤ 8 words)\n'
+        '   - "detail": one-sentence explanation of what will happen\n'
+        "4. Plan must be complete — cover every action needed from launch to final goal.\n"
+        "5. Be specific: mention app names, button labels, search terms from the user's prompt.\n"
+        f"6. Available tools: {tool_list}\n\n"
+        "EXAMPLE for 'Open Instagram, search Rhea Patel, send hi':\n"
+        '{"steps":['
+        '{"step":1,"title":"Launch Instagram","detail":"Open the Instagram app on the device."},'
+        '{"step":2,"title":"Tap Search icon","detail":"Tap the magnifying-glass search tab at the bottom navigation bar."},'
+        '{"step":3,"title":"Type \'Rhea Patel\'","detail":"Enter the name Rhea Patel into the search input field."},'
+        '{"step":4,"title":"Open first result","detail":"Tap the first profile result that appears in the search list."},'
+        '{"step":5,"title":"Tap Message button","detail":"Tap the Message or DM button on the profile page."},'
+        '{"step":6,"title":"Type message \'hi\'","detail":"Type the word hi into the message compose box."},'
+        '{"step":7,"title":"Send the message","detail":"Tap the Send button to deliver the message."}'
+        ']}'
+    )
+    try:
+        raw = call_llm(system, f"User goal: {prompt}", model_name, json_mode=True)
+        raw = re.sub(r"^```[a-z]*\n?", "", raw).rstrip("`").strip()
+        data = json.loads(raw)
+        steps = data.get("steps", [])
+        if not isinstance(steps, list) or len(steps) == 0:
+            raise ValueError("Empty steps list")
+        return steps
+    except Exception as e:
+        st.error(f"Plan generation failed: {e}")
+        return []
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ── REAL-TIME EXECUTION LOG  (Claude-style step tracker) ─────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+def rt_log(title: str, detail: str = "", status: str = "running") -> str:
+    """
+    Append a step to the real-time steps list and return its ID.
+    status: 'pending' | 'running' | 'done' | 'error' | 'skip'
+    """
+    import uuid
+    step_id = str(uuid.uuid4())
+    st.session_state.rt_steps.append({
+        "id": step_id,
+        "title": title,
+        "detail": detail,
+        "status": status,
+    })
+    return step_id
+
+
+def rt_update(step_id: str, status: str, detail: str = None):
+    """Update an existing real-time step by ID."""
+    for s in st.session_state.rt_steps:
+        if s["id"] == step_id:
+            s["status"] = status
+            if detail is not None:
+                s["detail"] = detail
+            break
+
+
+def render_rt_steps():
+    """
+    Render the Claude-style real-time execution panel.
+    Each step shows an icon, title, and optional detail line.
+    """
+    STATUS_ICON = {
+        "pending": "⬜",
+        "running": "🔄",
+        "done":    "✅",
+        "error":   "❌",
+        "skip":    "⏭️",
+    }
+    STATUS_COLOR = {
+        "pending": "#555",
+        "running": "#4fc3f7",
+        "done":    "#66bb6a",
+        "error":   "#ef5350",
+        "skip":    "#888",
+    }
+    steps = st.session_state.rt_steps
+    if not steps:
+        return
+
+    html_parts = [
+        '<div style="'
+        'background:#0f0f0f;border-radius:12px;padding:18px 20px;'
+        'border:1px solid #2a2a2a;font-family:Inter,system-ui,sans-serif;'
+        'max-height:520px;overflow-y:auto;">',
+        '<div style="color:#aaa;font-size:11px;text-transform:uppercase;'
+        'letter-spacing:1.2px;margin-bottom:14px;">⚡ Execution Log</div>',
+    ]
+
+    for i, step in enumerate(steps):
+        icon = STATUS_ICON.get(step["status"], "⬜")
+        color = STATUS_COLOR.get(step["status"], "#aaa")
+        is_running = step["status"] == "running"
+
+        # Pulsing animation for the running step
+        pulse_style = (
+            'animation:pulse 1.4s ease-in-out infinite;'
+            if is_running else ""
+        )
+
+        html_parts.append(
+            f'<div style="display:flex;align-items:flex-start;gap:10px;'
+            f'padding:9px 10px;border-radius:8px;margin-bottom:4px;'
+            f'background:{"#1a1a2e" if is_running else "transparent"};'
+            f'border-left:3px solid {color};{pulse_style}">'
+            f'<span style="font-size:15px;min-width:22px;">{icon}</span>'
+            f'<div>'
+            f'<div style="color:{color};font-weight:{"600" if is_running else "400"};'
+            f'font-size:13.5px;line-height:1.3;">{i+1}. {step["title"]}</div>'
+        )
+        if step["detail"]:
+            html_parts.append(
+                f'<div style="color:#777;font-size:12px;margin-top:3px;'
+                f'line-height:1.4;">{step["detail"][:160]}</div>'
+            )
+        html_parts.append('</div></div>')
+
+    html_parts.append('</div>')
+    # Inject CSS keyframe
+    html_parts.insert(0,
+        '<style>@keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}</style>'
+    )
+    st.components.v1.html("".join(html_parts), height=min(560, 80 + 54 * len(steps)))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ── PATCHED log() that also feeds the real-time panel ────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+_RT_RUNNING_ID = [None]   # track the currently "running" step
+
+
+def log_rt(message: str, level: str = "info"):
+    """
+    Drop-in replacement for log() that also updates the rt_steps panel.
+    Levels: step → new running item | success → mark done | error → mark error
+             info → append detail to current running step
+    """
+    import uuid
+    log_id = str(uuid.uuid4())
+    st.session_state.logs.append({
+        "id": log_id, "message": message, "type": level, "feedback": None
+    })
+
+    if level == "step":
+        if _RT_RUNNING_ID[0]:
+            rt_update(_RT_RUNNING_ID[0], "done")
+        rid = rt_log(message, status="running")
+        _RT_RUNNING_ID[0] = rid
+    elif level == "success":
+        if _RT_RUNNING_ID[0]:
+            rt_update(_RT_RUNNING_ID[0], "done", message)
+            _RT_RUNNING_ID[0] = None
+        else:
+            rt_log(message, status="done")
+    elif level == "error":
+        if _RT_RUNNING_ID[0]:
+            rt_update(_RT_RUNNING_ID[0], "error", message)
+            _RT_RUNNING_ID[0] = None
+        else:
+            rt_log(message, status="error")
+    else:
+        if _RT_RUNNING_ID[0]:
+            for s in st.session_state.rt_steps:
+                if s["id"] == _RT_RUNNING_ID[0]:
+                    s["detail"] = (s["detail"] + "  " + message).strip()
+                    break
+        else:
+            rt_log(message, status="done")
+
+    return log_id
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # ── UI ────────────────────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── Prompt input (shown always) ───────────────────────────────────────────────
 if automation_mode == "🌐 For Web":
     user_input = st.text_area(
         "What should the browser do?",
-        placeholder="Go to https://www.bugzilla-dev.allizom.org/home and go to Thunderbird manager account",
+        placeholder="Go to https://example.com and click Sign Up",
         height=100,
+        key="user_input_web",
     )
     st.caption("⚠️ **Security tip**: use environment variables for passwords instead of the prompt.")
-
-    if st.button("▶️ Execute (Web)", use_container_width=True):
-        if user_input:
-            st.session_state.logs        = []
-            st.session_state.screenshot  = None
-            st.session_state.screenshots = []
-            with st.spinner("Running web automation…"):
-                asyncio.run(run_smart_flow(user_input, model_name))
-        else:
-            st.warning("Please enter a command.")
 else:
     user_input = st.text_area(
         "What should the Android device do?",
-        placeholder="Open YouTube and search for cat videos",
+        placeholder="Open Instagram, search for Rhea Patel and say hi",
         height=100,
+        key="user_input_android",
     )
     st.caption("📱 Make sure your Android device is connected via USB with USB Debugging enabled.")
 
-    if st.button("▶️ Execute (Android)", use_container_width=True):
-        if user_input:
-            st.session_state.logs        = []
-            st.session_state.screenshot  = None
-            st.session_state.screenshots = []
-            with st.spinner("Running Android automation…"):
-                run_android_flow(user_input, model_name, call_llm)
+# ── PLAN BUTTON ───────────────────────────────────────────────────────────────
+if st.button("🗺️ Generate Execution Plan", use_container_width=True,
+             disabled=st.session_state.is_running):
+    if not user_input.strip():
+        st.warning("Please enter a command first.")
+    else:
+        st.session_state.execution_plan  = None
+        st.session_state.plan_approved   = None
+        st.session_state.plan_denial_count = 0
+        st.session_state.pending_prompt  = user_input.strip()
+        st.session_state.logs            = []
+        st.session_state.rt_steps        = []
+        st.session_state.screenshots     = []
+        st.session_state.script_buffer   = []
+        st.session_state.feedback_data   = {}
+
+        with st.spinner("🧠 Generating your execution plan…"):
+            plan_steps = generate_execution_plan(
+                user_input.strip(), automation_mode, model_name
+            )
+        if plan_steps:
+            st.session_state.execution_plan = plan_steps
+            st.rerun()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ── PLAN DISPLAY + APPROVAL  ──────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+if st.session_state.execution_plan and st.session_state.plan_approved is None:
+    plan = st.session_state.execution_plan
+
+    # ── Helper: pick a relevant icon based on step content ──
+    def _step_icon(title: str, detail: str) -> str:
+        t = (title + " " + detail).lower()
+        if any(w in t for w in ["navigat", "open", "go to", "launch", "url", "visit"]): return "🌐"
+        if any(w in t for w in ["type", "enter", "fill", "write", "input", "search for"]): return "⌨️"
+        if any(w in t for w in ["click", "tap", "press", "button", "select", "choose"]): return "🖱️"
+        if any(w in t for w in ["search", "find", "look", "query", "magnif"]): return "🔍"
+        if any(w in t for w in ["message", "send", "dm", "chat", "compose"]): return "💬"
+        if any(w in t for w in ["screenshot", "photo", "capture", "snap"]): return "📷"
+        if any(w in t for w in ["scroll", "swipe", "drag"]): return "↓️"
+        if any(w in t for w in ["login", "sign in", "auth", "password"]): return "🔐"
+        if any(w in t for w in ["wait", "load", "ready"]): return "⏳"
+        return "⚙️"
+
+    total = len(plan)
+
+    # ── Outer card wrapper ──
+    st.markdown(
+        '<style>'
+        '@keyframes borderPulse{0%,100%{border-color:#1f6feb}50%{border-color:#58a6ff}}'
+        '@keyframes badgePop{0%{transform:scale(0.8);opacity:0}100%{transform:scale(1);opacity:1}}'
+        '</style>'
+        '<div style="'
+        'background:linear-gradient(145deg,#0d1117 0%,#161b22 50%,#0d1117 100%);'
+        'border:1.5px solid #1f6feb;border-radius:16px;padding:0;'
+        'font-family:Inter,system-ui,sans-serif;'
+        'box-shadow:0 0 32px rgba(31,111,235,0.15),0 4px 24px rgba(0,0,0,0.5);'
+        'animation:borderPulse 2s ease-in-out infinite;'
+        'margin:12px 0 8px 0;">'
+        '<div style="'
+        'padding:18px 24px 14px 24px;'
+        'border-bottom:1px solid #21262d;'
+        'display:flex;align-items:center;gap:12px;">'
+        '<div style="'
+        'background:linear-gradient(135deg,#1f6feb,#388bfd);'
+        'border-radius:8px;padding:6px 12px;'
+        'color:#fff;font-weight:700;font-size:12px;'
+        'letter-spacing:0.5px;text-transform:uppercase;'
+        'box-shadow:0 2px 8px rgba(31,111,235,0.4);'
+        f'">{total} STEPS</div>'
+        '<div style="color:#58a6ff;font-size:15px;font-weight:700;letter-spacing:0.3px;">'
+        '📋 Implementation Plan — Review Before Execution</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    # ── Steps list ──
+    for i, step in enumerate(plan):
+        num    = step.get("step", i + 1)
+        title  = step.get("title", "")
+        detail = step.get("detail", "")
+        icon   = _step_icon(title, detail)
+        is_last = (i == total - 1)
+        border_b = "" if is_last else "border-bottom:1px solid #21262d;"
+        st.markdown(
+            f'<div style="'
+            f'display:flex;gap:14px;align-items:flex-start;'
+            f'padding:14px 24px;{border_b}'
+            f'transition:background 0.2s;'
+            f'">'
+            # Step number badge
+            f'<div style="'
+            f'min-width:30px;height:30px;'
+            f'background:linear-gradient(135deg,#1f6feb,#388bfd);'
+            f'border-radius:50%;'
+            f'display:flex;align-items:center;justify-content:center;'
+            f'color:#fff;font-weight:700;font-size:13px;flex-shrink:0;'
+            f'box-shadow:0 2px 8px rgba(31,111,235,0.35);'
+            f'animation:badgePop 0.3s ease {i*0.05:.2f}s both;'
+            f'">{num}</div>'
+            # Icon
+            f'<div style="font-size:18px;padding-top:5px;flex-shrink:0;">{icon}</div>'
+            # Text block
+            f'<div style="flex:1;">'
+            f'<div style="color:#e6edf3;font-weight:600;font-size:14px;line-height:1.35;">'
+            f'{title}</div>'
+            f'<div style="color:#8b949e;font-size:12.5px;margin-top:4px;line-height:1.5;">'
+            f'{detail}</div>'
+            f'</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    # Close outer card
+    st.markdown('<div style="padding:12px 24px;border-top:1px solid #21262d;'
+                'color:#6e7681;font-size:11.5px;">'
+                '⚠️ Review each step carefully. Once approved, execution begins automatically.'
+                '</div></div>', unsafe_allow_html=True)
+    st.markdown("")
+
+    # ── Regeneration notice ──
+    if st.session_state.plan_denial_count > 0:
+        st.info(f"♻️ Plan regenerated (attempt {st.session_state.plan_denial_count + 1}). "
+                f"Please review the new steps above.")
+
+    # ── Approval buttons ──
+    approve_col, gap_col, deny_col = st.columns([0.48, 0.04, 0.48])
+    with approve_col:
+        if st.button(
+            "✅\u2002 Approve & Execute",
+            use_container_width=True, type="primary",
+            help="Execute all steps shown above in sequence"
+        ):
+            st.session_state.plan_approved = True
+            st.rerun()
+    with deny_col:
+        if st.button(
+            "🔄\u2002 Deny & Regenerate",
+            use_container_width=True,
+            help="Ask the AI to create a different plan"
+        ):
+            st.session_state.plan_denial_count += 1
+            st.session_state.plan_approved = None
+            st.session_state.execution_plan = None
+            with st.spinner("♻️ Generating a new plan…"):
+                new_plan = generate_execution_plan(
+                    st.session_state.pending_prompt, automation_mode, model_name
+                )
+            if new_plan:
+                st.session_state.execution_plan = new_plan
+            st.rerun()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ── EXECUTE after approval ────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+if st.session_state.plan_approved is True and not st.session_state.is_running:
+    st.session_state.is_running    = True
+    st.session_state.logs          = []
+    st.session_state.script_buffer = []
+    st.session_state.screenshots   = []
+    st.rerun()
+
+if st.session_state.is_running:
+    prompt_to_run    = st.session_state.pending_prompt
+    plan_steps_cache = st.session_state.execution_plan or []
+    target_lang      = st.session_state.get("export_lang", "Python")
+
+    # ── Step overview panel (all steps visible before & during execution) ──────
+    def _step_icon2(title: str, detail: str) -> str:
+        t = (title + " " + detail).lower()
+        if any(w in t for w in ["navigat","open","go to","launch","url","visit"]): return "🌐"
+        if any(w in t for w in ["type","enter","fill","write","input","search for"]): return "⌨️"
+        if any(w in t for w in ["click","tap","press","button","select","choose"]): return "🖱️"
+        if any(w in t for w in ["search","find","look","query","magnif"]): return "🔍"
+        if any(w in t for w in ["message","send","dm","chat","compose"]): return "💬"
+        if any(w in t for w in ["screenshot","photo","capture","snap"]): return "📷"
+        if any(w in t for w in ["scroll","swipe","drag"]): return "⬇️"
+        if any(w in t for w in ["login","sign in","auth","password"]): return "🔐"
+        return "⚙️"
+
+    if plan_steps_cache:
+        st.markdown(
+            '<div style="'
+            'background:#161b22;border:1px solid #21262d;border-radius:12px;'
+            'padding:16px 20px;margin-bottom:14px;'
+            'font-family:Inter,system-ui,sans-serif;">'
+            '<div style="color:#58a6ff;font-size:12px;font-weight:600;'
+            'text-transform:uppercase;letter-spacing:1px;margin-bottom:12px;">'
+            '⚡ Execution Overview</div>',
+            unsafe_allow_html=True,
+        )
+        cols_n = min(len(plan_steps_cache), 3)
+        rows   = [plan_steps_cache[i:i+cols_n]
+                  for i in range(0, len(plan_steps_cache), cols_n)]
+        for row in rows:
+            cols = st.columns(len(row))
+            for col, ps in zip(cols, row):
+                snum   = ps.get("step", "")
+                stitle = ps.get("title", "")
+                sdet   = ps.get("detail", "")
+                sicon  = _step_icon2(stitle, sdet)
+                with col:
+                    st.markdown(
+                        f'<div style="'
+                        f'background:#0d1117;border:1px solid #30363d;'
+                        f'border-radius:8px;padding:10px 12px;'
+                        f'border-left:3px solid #388bfd;">'
+                        f'<div style="display:flex;align-items:center;gap:8px;'
+                        f'margin-bottom:4px;">'
+                        f'<div style="background:#1f6feb;border-radius:50%;'
+                        f'width:20px;height:20px;display:flex;'
+                        f'align-items:center;justify-content:center;'
+                        f'color:#fff;font-size:11px;font-weight:700;flex-shrink:0;">'
+                        f'{snum}</div>'
+                        f'<span style="font-size:14px;">{sicon}</span>'
+                        f'<span style="color:#c9d1d9;font-size:12.5px;'
+                        f'font-weight:600;">{stitle}</span>'
+                        f'</div>'
+                        f'<div style="color:#6e7681;font-size:11px;'
+                        f'line-height:1.4;padding-left:28px;">'
+                        f'{sdet[:70]}{"..." if len(sdet)>70 else ""}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    # ── Claude-style live execution panel ─────────────────────────────────────
+    # st.status() is Streamlit's native streaming API — writes inside it are
+    # pushed live to the browser via websocket even during asyncio.run().
+    exec_col, code_col = st.columns([0.60, 0.40])
+
+    with exec_col:
+        with st.status(
+            "⚡ Running automation — please wait...",
+            expanded=True,
+        ) as exec_status:
+
+            exec_status.write(
+                "🚀 **Automation engine starting** — "
+                f'*"{prompt_to_run[:80]}{"..." if len(prompt_to_run) > 80 else ""}"*'
+            )
+
+            try:
+                if automation_mode == "🌐 For Web":
+                    asyncio.run(
+                        run_smart_flow(
+                            prompt_to_run, model_name,
+                            status_obj=exec_status,
+                        )
+                    )
+                else:
+                    exec_status.write("📱 Connecting to Android device...")
+                    run_android_flow(prompt_to_run, model_name, call_llm)
+                    exec_status.write("✅ **Android automation complete!**")
+
+            except Exception as _ex:
+                exec_status.write(f"❌ **Fatal error:** {_ex}")
+                log(f"Fatal error: {_ex}", "error")
+
+            exec_status.update(
+                label="✅ Automation finished!",
+                state="complete",
+                expanded=False,
+            )
+
+    with code_col:
+        if st.session_state.script_buffer:
+            st.subheader("📜 Generated Script")
+            raw = "async (page) => {\n" + "\n".join(
+                [f"  // Step\n{s}" for s in st.session_state.script_buffer]
+            ) + "\n}"
+            converted = converter.convert(raw, target_lang)
+            st.code(converted, language=target_lang.lower())
         else:
-            st.warning("Please enter a command.")
+            st.info("📝 Script will appear here once browser interactions run.")
 
-# ── Output ────────────────────────────────────────────────────────────────────
-if st.session_state.logs:
-    st.subheader("Execution Log")
-    for entry in st.session_state.logs:
-        t = entry["type"]
-        if t == "step":      st.info(entry["message"])
-        elif t == "success": st.success(entry["message"])
-        elif t == "error":   st.error(entry["message"])
-        else:                st.markdown(entry["message"])
+    # Mark execution finished
+    st.session_state.is_running   = False
+    st.session_state.plan_approved = None
 
-# ── Agent State Panel ────────────────────────────────────────────────────────
+    # ── Completion banner ──────────────────────────────────────────────────────
+    st.markdown(
+        '<div style="'
+        'background:linear-gradient(135deg,#0f2a1a,#1a3a2a);'
+        'border:1px solid #238636;border-radius:12px;'
+        'padding:16px 22px;margin:16px 0;'
+        'font-family:Inter,system-ui,sans-serif;'
+        'display:flex;align-items:center;gap:14px;">'
+        '<div style="font-size:28px;">&#x1F389;</div>'
+        '<div>'
+        '<div style="color:#3fb950;font-weight:700;font-size:15px;">'
+        'Automation Complete!</div>'
+        '<div style="color:#8b949e;font-size:12.5px;margin-top:3px;">'
+        'All planned steps have been executed. Review the log below if needed.'
+        '</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    # ── Full execution log + feedback ──────────────────────────────────────────
+    with st.expander("📋 Full Execution Log & Feedback", expanded=False):
+        for entry in st.session_state.logs:
+            log_id = entry.get("id", "none")
+            t      = entry["type"]
+            msg    = entry["message"]
+            inner_log, inner_fb = st.columns([0.85, 0.15])
+            with inner_log:
+                if t == "step":      st.info(msg)
+                elif t == "success": st.success(msg)
+                elif t == "error":   st.error(msg)
+                else:                st.markdown(msg)
+            with inner_fb:
+                c1, c2 = st.columns(2)
+                with c1:
+                    if st.button("👍", key=f"up_{log_id}"):
+                        st.session_state.feedback_data[log_id] = "up"
+                        st.toast("Feedback recorded!")
+                with c2:
+                    if st.button("👎", key=f"dn_{log_id}"):
+                        st.session_state.feedback_data[log_id] = "down"
+                        st.toast("Correction hint saved.")
+                if st.session_state.feedback_data.get(log_id) == "down":
+                    corr = st.text_input(
+                        "Correction:",
+                        placeholder="e.g. 'Click the second login button'",
+                        key=f"corr_{log_id}"
+                    )
+                    if st.button("🚀 Re-run with Correction", key=f"proc_{log_id}"):
+                        resume_hint = {
+                            "what_i_see": "User flagged step as wrong.",
+                            "why_it_failed": "Human feedback.",
+                            "new_strategy": corr or "Retry with different approach."
+                        }
+                        with st.status(
+                            "⚡ Re-running with correction...",
+                            expanded=True,
+                        ) as fix_status:
+                            fix_status.write(f"🔧 Applying correction: *{corr[:80]}*")
+                            if automation_mode == "🌐 For Web":
+                                asyncio.run(run_smart_flow(
+                                    prompt_to_run, model_name,
+                                    initial_hint=resume_hint,
+                                    status_obj=fix_status,
+                                ))
+                            else:
+                                run_android_flow(
+                                    prompt_to_run, model_name, call_llm,
+                                    initial_hint=resume_hint,
+                                )
+                            fix_status.update(
+                                label="✅ Correction applied!",
+                                state="complete", expanded=False,
+                            )
+
+    # ── Script download ────────────────────────────────────────────────────────
+    if st.session_state.script_buffer:
+        raw = "async (page) => {\n" + "\n".join(
+            [f"  // Step\n{s}" for s in st.session_state.script_buffer]
+        ) + "\n}"
+        converted = converter.convert(raw, target_lang)
+        st.download_button(
+            label=f"📥 Download {target_lang} Script",
+            data=converted,
+            file_name=(
+                "automation_script."
+                + ("py" if target_lang == "Python"
+                   else "robot" if target_lang == "Robot"
+                   else "ts" if target_lang == "TypeScript"
+                   else "js")
+            ),
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+# ── Screenshots ───────────────────────────────────────────────────────────────
+if st.session_state.screenshots and not st.session_state.is_running:
+    st.divider()
+    st.subheader("📸 Step-by-Step Snapshots")
+    for i, shot in enumerate(st.session_state.screenshots):
+        with st.expander(f"Step {shot['step']}",
+                         expanded=(i == len(st.session_state.screenshots) - 1)):
+            st.image(shot["data"])
+elif st.session_state.screenshot and not st.session_state.is_running:
+    st.divider()
+    st.subheader("📸 Final State")
+    st.image(st.session_state.screenshot)
+
+# ── Agent State Panel (sidebar) ───────────────────────────────────────────────
 if st.session_state.agent_state:
     st.sidebar.divider()
     st.sidebar.subheader("🚀 Live Agent State")
     for k, v in st.session_state.agent_state.items():
         st.sidebar.markdown(f"**{k}**: {v}")
-
-if st.session_state.screenshots:
-    st.divider()
-    st.subheader("Step-by-Step Snapshots")
-    for i, shot in enumerate(st.session_state.screenshots):
-        with st.expander(
-            f"Step {shot['step']}",
-            expanded=(i == len(st.session_state.screenshots) - 1)
-        ):
-            st.image(shot["data"])
-elif st.session_state.screenshot:
-    st.divider()
-    st.subheader("Final State")
-    st.image(st.session_state.screenshot)

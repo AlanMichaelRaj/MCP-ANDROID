@@ -21,7 +21,15 @@ except ImportError:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _log(message, level="info"):
-    st.session_state.logs.append({"message": message, "type": level})
+    import uuid
+    log_id = str(uuid.uuid4())
+    st.session_state.logs.append({
+        "id": log_id,
+        "message": message, 
+        "type": level,
+        "feedback": None
+    })
+    return log_id
 
 
 def _adb(*args) -> str:
@@ -135,15 +143,19 @@ def build_android_semantic_map(snapshot: str) -> dict:
     """Parse the snapshot into a structured dict of element categories."""
     elements = {
         "buttons": [], "inputs": [], "text_views": [],
-        "images": [], "other_clickable": [],
+        "images": [], "navigation_tabs": [], "other_clickable": [],
     }
     for line in snapshot.splitlines():
         lower = line.lower().strip()
         if not lower or lower.startswith("device:") or lower.startswith("screen:"):
             continue
-        if "button" in lower:
+        
+        # Specific detection for navigation tabs (common in social apps)
+        if any(x in lower for x in ["tab", "bottomnavigation", "tabitem"]):
+            elements["navigation_tabs"].append(line.strip())
+        elif "button" in lower:
             elements["buttons"].append(line.strip())
-        elif any(k in lower for k in ["edittext", "textfield", "searchview", "autocompletettextview"]):
+        elif any(k in lower for k in ["edittext", "textfield", "searchview", "autocomplete"]):
             elements["inputs"].append(line.strip())
         elif "imageview" in lower or "image" in lower:
             elements["images"].append(line.strip())
@@ -169,6 +181,7 @@ def generate_android_plan(
     smap = build_android_semantic_map(snapshot) if snapshot else {}
 
     map_block = "\nSEMANTIC DEVICE MAP (ground your actions HERE):\n"
+    map_block += f"  Tabs/Nav      : {smap.get('navigation_tabs', [])[:6]}\n"
     map_block += f"  Buttons       : {smap.get('buttons', [])[:8]}\n"
     map_block += f"  Inputs        : {smap.get('inputs', [])[:6]}\n"
     map_block += f"  TextViews     : {smap.get('text_views', [])[:8]}\n"
@@ -209,22 +222,27 @@ def generate_android_plan(
         "   - android_wait(seconds: int)             — wait for N seconds\n\n"
 
         "COMMON PACKAGE NAMES:\n"
+        "  WhatsApp → com.whatsapp\n"
+        "  Instagram → com.instagram.android\n"
+        "  X / Twitter → com.twitter.android\n"
         "  YouTube → com.google.android.youtube\n"
+        "  Facebook → com.facebook.katana\n"
+        "  Messenger → com.facebook.orca\n"
+        "  Spotify → com.spotify.music\n"
         "  Chrome → com.android.chrome\n"
         "  Settings → com.android.settings\n"
         "  Gmail → com.google.android.gm\n"
         "  Maps → com.google.android.apps.maps\n"
-        "  Phone → com.android.dialer\n"
-        "  Instagram → com.instagram.android\n"
-        "  WhatsApp → com.whatsapp\n"
-        "  Twitter/X → com.twitter.android\n\n"
+        "  LinkedIn → com.linkedin.android\n"
+        "  Phone → com.android.dialer\n\n"
 
-        "TIPS:\n"
-        "- After launching an app, wait 2-3 seconds for it to load.\n"
-        "- For search bars, tap the search icon/bar first, then type.\n"
-        "- Use android_press('back') to dismiss dialogs or go back.\n"
-        "- If you don't know the package name, try android_open_url for websites.\n"
-        "- When typing into a search field, look for EditText elements in the snapshot.\n\n"
+        "TIPS & APP KNOWLEDGE:\n"
+        "- **WhatsApp**: Look for 'Search' or 'New chat' to find contacts. The 'Send' button is often a child of a ViewGroup without text (use bounds or nearby resource-id).\n"
+        "- **Instagram**: To DM, look for 'Direct', 'Messenger', or a paper plane icon in the top right. Use 'Search' tab to find profiles.\n"
+        "- **X (Twitter)**: Use the bottom tabs to navigate. The 'Post' button is usually a '+' or quill icon.\n"
+        "- **General**: Wait 2-3s after execution. If you can't find a button by text, try clicking the icon's content-desc or bounds.\n"
+        "- For search bars, tap the search icon/bar first, then use android_type.\n"
+        "- Use android_press('back') to dismiss keyboard or popups.\n\n"
 
         "EXAMPLE OUTPUT:\n"
         '{"thought":"Need to open YouTube","tool_calls":[{"tool":"android_launch_app","arguments":{"package":"com.google.android.youtube"}}],"is_finished":false}\n\n'
@@ -455,7 +473,7 @@ def classify_android_error(text: str) -> tuple[bool, str]:
 
 
 # ── Main ReAct loop ───────────────────────────────────────────────────────────
-def run_android_flow(user_prompt: str, model_name: str, call_llm):
+def run_android_flow(user_prompt: str, model_name: str, call_llm, initial_hint: dict = None):
     """
     The main Android automation loop.
     Observe → Plan → Act → Repeat, same architecture as the web agent.
@@ -499,7 +517,7 @@ def run_android_flow(user_prompt: str, model_name: str, call_llm):
     max_steps       = 22
     step_count      = 0
     failed_attempts = []
-    semantic_hint   = None
+    semantic_hint   = initial_hint
     snapshot_text   = ""
 
     while step_count < max_steps:
