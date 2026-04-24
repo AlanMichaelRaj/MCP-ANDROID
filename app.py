@@ -1,5 +1,7 @@
 import streamlit as st
 import asyncio
+import base64
+from io import BytesIO
 import os
 import json
 import re
@@ -1407,13 +1409,17 @@ if st.session_state.is_running:
     with code_col:
         if st.session_state.script_buffer:
             st.subheader("📜 Generated Script")
-            raw = "async (page) => {\n" + "\n".join(
-                [f"  // Step\n{s}" for s in st.session_state.script_buffer]
-            ) + "\n}"
+            is_android = (automation_mode == "📱 For Android Device")
+            if is_android:
+                raw = "\n".join(st.session_state.script_buffer)
+            else:
+                raw = "async (page) => {\n" + "\n".join(
+                    [f"  // Step\n{s}" for s in st.session_state.script_buffer]
+                ) + "\n}"
             converted = converter.convert(raw, target_lang)
             st.code(converted, language=target_lang.lower())
         else:
-            st.info("📝 Script will appear here once browser interactions run.")
+            st.info("📝 Script will appear here once automation runs.")
 
     # Mark execution finished
     st.session_state.is_running   = False
@@ -1494,9 +1500,13 @@ if st.session_state.is_running:
 
     # ── Script download ────────────────────────────────────────────────────────
     if st.session_state.script_buffer:
-        raw = "async (page) => {\n" + "\n".join(
-            [f"  // Step\n{s}" for s in st.session_state.script_buffer]
-        ) + "\n}"
+        is_android_dl = (automation_mode == "📱 For Android Device")
+        if is_android_dl:
+            raw = "\n".join(st.session_state.script_buffer)
+        else:
+            raw = "async (page) => {\n" + "\n".join(
+                [f"  // Step\n{s}" for s in st.session_state.script_buffer]
+            ) + "\n}"
         converted = converter.convert(raw, target_lang)
         st.download_button(
             label=f"📥 Download {target_lang} Script",
@@ -1519,11 +1529,20 @@ if st.session_state.screenshots and not st.session_state.is_running:
     for i, shot in enumerate(st.session_state.screenshots):
         with st.expander(f"Step {shot['step']}",
                          expanded=(i == len(st.session_state.screenshots) - 1)):
-            st.image(shot["data"])
+            img_b64 = shot["data"]
+            if "," in img_b64:
+                img_b64 = img_b64.split(",", 1)[1]
+            st.image(BytesIO(base64.b64decode(img_b64)))
 elif st.session_state.screenshot and not st.session_state.is_running:
     st.divider()
     st.subheader("📸 Final State")
-    st.image(st.session_state.screenshot)
+    sc_data = st.session_state.screenshot
+    if isinstance(sc_data, str):
+        if "," in sc_data:
+            sc_data = sc_data.split(",", 1)[1]
+        st.image(BytesIO(base64.b64decode(sc_data)))
+    else:
+        st.image(sc_data)
 
 # ── Agent State Panel (sidebar) ───────────────────────────────────────────────
 if st.session_state.agent_state:
